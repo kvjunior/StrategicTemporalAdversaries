@@ -1,0 +1,1017 @@
+# ============================================================
+# STADPGraph Pivot Paper — Master Configuration
+# ============================================================
+# This file is the single source of truth for every experimental
+# protocol in the paper. The Python code (experiments.py, etc.)
+# reads it via PyYAML; reviewers can re-run any cell by editing
+# the relevant block here and invoking:
+#
+#     python main.py --config config.yaml --protocol vulnerability_study
+#     python main.py --config config.yaml --protocol all
+#
+# The seven 'pivot protocols' under Section 11 are the paper's
+# core contribution; the eight 'legacy protocols' below them are
+# retained from the pre-pivot codebase and remain valid
+# (used for supplementary tables and comparison baselines).
+#
+# Hardware target: 4x RTX 3090 (24GB) | 64-core Xeon Silver 4314
+# OS / Toolchain:  CentOS 7 | GCC 4.8.5 | CUDA 11.8 | PyTorch 2.1
+# ============================================================
+# Quick-start (one-machine smoke test):
+#   1.  Set hardware.gpus: [0]   (single GPU)
+#   2.  Set the per-protocol num_seeds: 1
+#   3.  Set federated.num_rounds: 5
+#   4.  Run:  python main.py --config config.yaml --protocol defender_pareto
+#       (defender_pareto needs no GPU; verifies the pipeline.)
+# ============================================================
+
+# ===================
+# Section 0: Top-Level Defaults (read by the pivot protocols)
+# ===================
+# Default dataset for any protocol that does not override it.
+# Choose one of the names defined under `datasets:` (Section 2).
+# For quick-start, "ethereum_s" is the smallest / fastest.
+dataset: "ethereum_s"
+
+
+# ===================
+# Section 1: Hardware
+# ===================
+hardware:
+  # GPU Configuration
+  gpus: [0, 1, 2, 3]                       # RTX 3090 device indices
+  gpu_memory_gb: 24                          # Per-GPU HBM capacity
+  primary_gpu: 0                             # Default device for single-GPU ops
+  
+  # Multi-GPU Strategy
+  distributed:
+    backend: "nccl"                          # NCCL for GPU collective ops
+    strategy: "data_parallel"                # DataParallel (DDP requires newer GCC)
+    # NOTE: CentOS 7 + GCC 4.8.5 limits us to DataParallel.
+    # torch.compile() and FullyShardedDataParallel are NOT available.
+    find_unused_parameters: true             # Required for partial freezing in federated
+    
+  # CPU / Memory
+  num_workers: 12                            # DataLoader workers (leave headroom for system)
+  pin_memory: true                           # Faster host→device transfer
+  prefetch_factor: 2                         # Batches prefetched per worker
+  
+  # Memory Efficiency (critical for 24GB GPUs)
+  mixed_precision: true                      # AMP: fp16 forward, fp32 accumulation
+  gradient_checkpointing: true               # Recompute activations to save memory
+  empty_cache_frequency: 10                  # torch.cuda.empty_cache() every N batches
+  max_split_size_mb: 128                     # PYTORCH_CUDA_ALLOC_CONF max_split_size
+  
+  # Automatic Batch Size Tuning
+  auto_batch_size:
+    enabled: true                            # Auto-reduce batch size on OOM
+    initial_batch_size: 512                  # Start here
+    min_batch_size: 32                       # Never go below this
+    reduction_factor: 0.5                    # Halve on each OOM
+
+
+# ====================
+# Section 2: Datasets
+# ====================
+datasets:
+  # --- Ethereum-S: Smallest dataset, fastest iteration ---
+  ethereum_s:
+    name: "Ethereum-S"
+    path: "data/ethereum_s"
+    description: "Concentrated illicit address clusters from validated reports"
+    source: "Wu et al. 2021 + Etherscan label cloud"
+    num_nodes: 1_300_000
+    num_edges: 6_800_000
+    fraud_ratio: 0.021
+    temporal_range: ["2020-01-01", "2020-06-30"]
+    edge_features_dim: 8                     # amount, gas, gas_price, nonce, ...
+    node_features_dim: 16                    # degree, in/out ratio, avg_value, ...
+    
+  # --- Ethereum-P: Phishing-focused ---
+  ethereum_p:
+    name: "Ethereum-P"
+    path: "data/ethereum_p"
+    description: "Phishing scam addresses from verified Etherscan labels"
+    source: "Chen et al. 2021 + Etherscan"
+    num_nodes: 3_000_000
+    num_edges: 13_500_000
+    fraud_ratio: 0.015
+    temporal_range: ["2019-01-01", "2021-12-31"]
+    edge_features_dim: 8
+    node_features_dim: 16
+    
+  # --- Bitcoin-M: Medium Bitcoin network ---
+  bitcoin_m:
+    name: "Bitcoin-M"
+    path: "data/bitcoin_m"
+    description: "Medium-scale Bitcoin subset for mixing service detection"
+    source: "BitcoinHeist (Akcora et al. 2020) + WalletExplorer"
+    num_nodes: 2_500_000
+    num_edges: 14_000_000
+    fraud_ratio: 0.018
+    temporal_range: ["2015-01-01", "2015-09-30"]
+    edge_features_dim: 6                     # amount, fee, n_inputs, n_outputs, ...
+    node_features_dim: 12
+    
+  # --- Bitcoin-L: Largest dataset (requires multi-GPU sharding) ---
+  bitcoin_l:
+    name: "Bitcoin-L"
+    path: "data/bitcoin_l"
+    description: "Full-scale Bitcoin transactions with ransomware + laundering labels"
+    source: "BitcoinHeist (Akcora et al. 2020) + WalletExplorer + law enforcement"
+    num_nodes: 20_000_000
+    num_edges: 203_000_000
+    fraud_ratio: 0.012
+    temporal_range: ["2015-06-01", "2015-09-30"]
+    edge_features_dim: 6
+    node_features_dim: 12
+    requires_sharding: true                  # MUST shard across GPUs
+
+
+# ==============================
+# Section 3: Data Preprocessing
+# ==============================
+preprocessing:
+  # Temporal Train/Val/Test Splitting
+  # CRITICAL: Temporal split only (no random) to prevent data leakage
+  split:
+    method: "temporal"                       # Split by timestamp, NOT random
+    train_ratio: 0.70                        # First 70% of time range
+    val_ratio: 0.15                          # Next 15%
+    test_ratio: 0.15                         # Final 15%
+    
+  # Feature Normalization
+  normalization:
+    node_features: "standard"                # z-score: (x - μ) / σ
+    edge_features: "standard"
+    temporal_features: "min_max"             # Scale timestamps to [0, 1]
+    fit_on: "train"                          # Fit normalizer on train split only
+    
+  # Edge Sequence Construction (for SequenceEncoder)
+  edge_sequences:
+    max_seq_length: 50                       # Max transactions per node sequence
+    direction: "both"                        # "in", "out", or "both"
+    sort_by: "timestamp"                     # Chronological ordering
+    padding: "zero"                          # Zero-pad shorter sequences
+    cache_to_disk: true                      # Pre-compute and cache sequences
+    cache_dir: "data/cache/sequences"
+    num_workers: 16                          # Parallel sequence building
+    
+  # Subgraph Sampling (for large graphs that don't fit in memory)
+  sampling:
+    strategy: "temporal_neighbor"            # Sample temporal neighborhoods
+    num_neighbors: [15, 10, 5]              # Per-hop neighbor counts (3 hops)
+    temporal_window_hops: [3600, 7200, 86400]  # Time window per hop (s)
+    replace: false                           # Sample without replacement
+    
+  # Class Imbalance
+  # Note: Handled via focal loss in training, but oversampling available
+  oversampling:
+    enabled: false                           # Disabled (focal loss preferred)
+    strategy: "smote"
+    target_ratio: 0.1                        # Upsample fraud to 10%
+
+  # ---------------------------------------------------------------
+  # Synthetic-data fallback (read by data.py).
+  # If a dataset's `path` does not contain real on-disk data, data.py
+  # SYNTHESISES a temporal fraud graph for end-to-end runnability.
+  # Synthetic datasets are loudly tagged with meta["synthetic"]=True so
+  # they can never be silently reported as real results.
+  # These knobs cap the synthesised size for tractability on a laptop;
+  # real data (when present) is never scaled.
+  # ---------------------------------------------------------------
+  synthesis:
+    max_nodes: 5000                          # Cap on synthetic |V|
+    max_edges: 40000                         # Cap on synthetic |E|
+
+  # ---------------------------------------------------------------
+  # Reference-time quantile (read by data.py).
+  # The adversary targets a reference time t*. By default it is the LATEST
+  # observed timestamp (quantile = 1.0), but a value slightly below 1
+  # (e.g. 0.999) is more robust to a single late outlier timestamp.
+  # ---------------------------------------------------------------
+  reference_time_quantile: 1.0
+
+
+# ========================================
+# Section 4: Model Architecture (ATDL)
+# Contribution 3: Adaptive Temporal
+# Discrepancy Learning
+# ========================================
+model:
+  name: "STADPGraph"
+  
+  # --- Input Projection ---
+  input_projection:
+    node_input_dim: null                     # Auto-detected from dataset
+    edge_input_dim: null                     # Auto-detected from dataset
+    projection_dim: 256                      # Project all features to this dim
+    activation: "gelu"
+    dropout: 0.1
+    
+  # --- Sequence Encoder (GRU for edge attribute sequences) ---
+  sequence_encoder:
+    type: "gru"
+    input_dim: null                          # Auto-detected from edge_features_dim
+    hidden_dim: 128
+    num_layers: 2
+    dropout: 0.1
+    bidirectional: false
+    max_seq_length: 50
+    # LRU cache for hidden states (streaming efficiency)
+    cache_size: 100_000                      # Cache recent node hidden states
+    
+  # --- Temporal Positional Encoding ---
+  temporal_encoding:
+    dim: 64
+    num_frequency_bands: 16
+    learnable: true
+    max_period: 86400                        # 1 day in seconds
+    min_period: 1                            # 1 second
+    
+  # --- Multi-Scale Temporal Attention (NOVEL) ---
+  # Each attention head operates on a DIFFERENT temporal resolution.
+  # Fraud patterns manifest at different scales:
+  #   - Flash loans / sandwich attacks: seconds (60s)
+  #   - Pump-and-dump coordination: minutes (300s)
+  #   - Layering / structuring: hours (3600s)
+  #   - Long-term laundering: days (86400s)
+  temporal_attention:
+    hidden_dim: 256
+    num_heads: 8                             # 2 heads per temporal scale
+    temporal_scales: [60, 300, 3600, 86400]  # 1min, 5min, 1h, 1day (seconds)
+    heads_per_scale: 2                       # 2 attention heads per scale
+    scale_fusion: "learned_gate"             # Learned gating for scale fusion
+    dropout: 0.1
+    attention_dropout: 0.05                  # Separate dropout on attention weights
+    use_relative_encoding: true              # Relative temporal encoding in attention
+    temperature: 1.0                         # Attention temperature (tunable)
+    
+  # --- Discrepancy-Aware Message Passing (NOVEL) ---
+  # Encodes directional DIFFERENCE between src/dst representations.
+  # Fraudulent nodes have anomalous discrepancy patterns vs. neighbors.
+  # Message: m_{u→v} = MLP([h_u; h_v; h_u - h_v; h_u ⊙ h_v; e_uv])
+  discrepancy_gnn:
+    hidden_dim: 256
+    num_layers: 3
+    num_heads: 4
+    discrepancy_type: "bidirectional"        # Both src→dst and dst→src
+    discrepancy_features:                    # Which discrepancy ops to use
+      - "subtract"                           # h_src - h_dst
+      - "element_multiply"                   # h_src ⊙ h_dst
+      - "absolute_diff"                      # |h_src - h_dst|
+    aggregation: "attention_weighted"        # Attention-weighted neighbor aggregation
+    residual: true                           # Skip connections
+    layer_norm: true                         # Layer normalization
+    dropout: 0.15
+    message_dropout: 0.1                     # Dropout on messages specifically
+    jk_connection: "last"                    # Jumping knowledge: "last", "cat", "max"
+    
+  # --- Classification Head ---
+  classifier:
+    hidden_dims: [256, 128, 64]
+    dropout: 0.3
+    activation: "gelu"
+    batch_norm: false                        # LayerNorm preferred for graph data
+    layer_norm: true
+    output_dim: 2                            # Binary: fraud (1) vs. legitimate (0)
+
+
+# ========================================
+# Section 5: Privacy Mechanisms
+# (Pre-pivot Contribution 1: Temporal Neighborhood Privacy / TNP.
+#  Post-pivot: TNP is the *attackable* mechanism; the defense is
+#  BoundedTNP. Both live in privacy.py; this block configures them.)
+# ========================================
+privacy:
+  # ---------------------------------------------------------------
+  # Top-level switch: which mechanism the model uses for noise injection.
+  #
+  # Options (defined in privacy.py):
+  #   "standard"        — worst-case-sensitivity Gaussian (baseline).
+  #   "tnp"             — Temporal Neighborhood Privacy (attackable).
+  #   "randomized_tnp"  — Naive defense; PROVABLY FAILS (Prop. 1). Kept
+  #                       so the negative-result experiment runs in the
+  #                       same harness as the others.
+  #   "bounded_tnp"     — The defense: hard cap on per-node sensitivity.
+  #                       Theorem 2 holds at runtime; verified per round.
+  #
+  # `enabled: false` disables DP entirely (used by some baselines).
+  # ---------------------------------------------------------------
+  enabled: true
+  mechanism: "tnp"                           # Default: study the vulnerable mechanism
+  epsilon_total: 1.0                         # Total privacy budget ε
+  delta: 1.0e-5                              # Failure probability δ
+  rng_seed: 0                                # Seed for the mechanism's RNG
+
+  # --- TNP: Novel DP Mechanism for Temporal Graphs (the attackable one) ---
+  tnp:
+    enabled: true
+    epsilon_total: 1.0                       # Total privacy budget ε
+    delta: 1.0e-5                            # Failure probability δ
+    
+    # Temporal Decay (core of TNP novelty)
+    decay_alpha: 0.1                         # α: temporal influence decay rate
+    # Noise reduction factor = (1 - e^{-αW}) / (1 - e^{-α})
+    # With α=0.1, W=50: factor ≈ 0.079 → ~92% noise reduction vs Gaussian
+    
+    noise_mechanism: "gaussian"              # Gaussian for (ε,δ)-DP
+    sensitivity_estimation: "local"          # "local" (TNP) or "global" (standard)
+    
+    # Adaptive Gradient Clipping
+    clipping_strategy: "adaptive_quantile"   # "fixed", "adaptive_quantile"
+    clipping_quantile: 0.95                  # Clip at 95th percentile of grad norms
+    clipping_min: 0.1                        # Floor for adaptive clipping bound
+    clipping_max: 10.0                       # Ceiling for adaptive clipping bound
+    clipping_ema_decay: 0.99                 # EMA decay for tracking gradient norms
+    
+    # Per-layer noise calibration
+    per_layer_noise: false                   # If true, calibrate noise per layer
+    # (experimental: may improve utility but complicates accounting)
+
+  # --- RandomizedTNP: the naive defense (NEGATIVE-RESULT BASELINE) ---
+  # Each round the defender samples α from a public distribution Q
+  # over (alpha_low, alpha_high). The adversary sees Q (Kerckhoffs)
+  # but not the per-round realisation. Despite the intuition, this is
+  # provably WORSE than deterministic TNP at α = E[α] — see Prop. 1 in
+  # the paper and the kernel docstring in privacy.py.
+  randomized_tnp:
+    alpha_low: 0.05                          # Support lower bound
+    alpha_high: 0.20                         # Support upper bound
+    distribution: "uniform"                  # "uniform" or "log_uniform"
+
+  # --- BoundedTNP: the principled defense (THE PAPER'S CONTRIBUTION) ---
+  # Caps per-node sensitivity at S_cap. σ_v = C · min(S(v,t), S_cap) · σ_base.
+  # Theorem 2 (privacy.py + game.py) holds DETERMINISTICALLY at this cap.
+  # See defender_pareto experiment for how to choose S_cap from data.
+  bounded_tnp:
+    decay_alpha: 0.1                         # α (same as TNP; the cap is downstream)
+    sensitivity_cap: 4.0                     # S_cap — the attack ceiling
+    # Recommended values from the Pareto analysis:
+    #   S_cap = 2.0   ⇒ ~15% honest util loss, ~5x attack reduction
+    #   S_cap = 4.0   ⇒ ~4% honest util loss,  ~2x attack reduction  (default)
+    #   S_cap = 8.0   ⇒ <1% honest util loss,  ~1.2x attack reduction
+    
+  # --- Rényi DP Accounting ---
+  # NOTE: These values are documentation-only. The deployed
+  # privacy.RenyiAccountant uses its own DEFAULT_ORDERS (an order set
+  # validated against Opacus's tight composition; max α = 64). The orders
+  # listed here describe the *space of values considered* during the
+  # accountant's design, not the actual runtime set. If you want to override
+  # the runtime orders, construct RenyiAccountant(orders=...) directly in
+  # privacy.py — there is no config-driven wiring yet.
+  rdp:
+    orders: [1.25, 1.5, 1.75, 2, 2.5, 3, 4, 6, 8, 16, 32, 64]
+    conversion_method: "optimal"             # min over α of (ρ(α) + log(1/δ)/(α-1))
+    # Reference: Mironov "Rényi Differential Privacy" CSF 2017, Wang et al.
+    # "Subsampled Rényi DP" AISTATS 2019. Implementation matches Opacus to
+    # 4 sig figs on the standard subsampled-Gaussian test case.
+    
+  # --- Privacy Budget Allocation ---
+  budget_allocation:
+    training_fraction: 0.85                  # 85% of ε for training
+    inference_fraction: 0.15                 # 15% of ε for inference/queries
+    # This split is reported in the paper to address Reviewer 2 D4
+    
+  # --- Server-side DP (legacy path — disabled by default post-refactor) ---
+  # When a model-side PrivacyMechanism is active (the new code path),
+  # server-side DP is OFF to avoid double-counting against the same (ε, δ).
+  # Set enabled=true ONLY if you want to STACK both layers — your call,
+  # not the paper's claim.
+  server_side_dp:
+    enabled: false
+
+  # --- Comparison Mode (for privacy analysis experiment) ---
+  comparison:
+    standard_gaussian:
+      # Standard Gaussian mechanism (baseline for comparison)
+      global_sensitivity: true               # Uses worst-case global sensitivity
+      fixed_clipping: 1.0                    # Fixed clipping bound C
+
+
+# ========================================
+# Section 5b: Strategic Temporal Adversary (NEW)
+# (The threat model. See adversary.py for the math and game.py for
+#  the Stackelberg integration. This block is consumed by
+#  experiments.py's make_adversary_game_factory.)
+# ========================================
+adversary:
+  # ----- Existence / engagement -----
+  enabled: true                              # Master switch (per-protocol can override)
+  type: "optimal"                            # "oblivious" | "greedy" | "optimal" | "white_box"
+                                             # 'optimal' is the strongest GRAY_BOX attack
+                                             #  and the paper's headline.
+  
+  # ----- Resource model -----
+  transaction_budget: 500                    # B: # malicious transactions per client per round
+                                             # (per-protocol sweep overrides this)
+  stealth_kl_budget: 0.20                    # τ: max KL(x ‖ p_honest)
+                                             #  - 0 ⇒ adversary must imitate honest traffic
+                                             #  - ∞ ⇒ no stealth constraint (worst case)
+  num_time_bins: 256                         # Discretisation of the time window for the
+                                             #  convex program (256 ⇒ 3 sig figs of objective)
+
+  # ----- Which nodes the adversary controls (default; per-client override below) -----
+  default_controlled_nodes: [0, 1, 2, 3]     # Falls back to these if no per-client setting
+
+  # ----- Reproducibility -----
+  rng_seed: 0                                # Seed for the adversary's RNG
+                                             # (round-shifted internally so each round is unique)
+
+  # ----- Per-client override (optional). Each client's adversary picks from this list. -----
+  # Format: client_<i>_controlled_nodes: [node_id, ...]
+  # Leave commented to use default_controlled_nodes.
+  # client_0_controlled_nodes: [12, 34, 56]
+  # client_1_controlled_nodes: [78, 90]
+
+
+# ========================================
+# Section 6: Federated Learning (PRFGA)
+# Contribution 2: Provably Robust Federated
+# Graph Aggregation
+# ========================================
+federated:
+  # --- Federation Setup ---
+  num_clients: 10                            # Default K (organizations)
+  num_rounds: 50                             # Federated training rounds
+  local_epochs: 3                            # Local training epochs per round
+  client_fraction: 0.8                       # Fraction of clients selected per round
+  
+  # --- Non-IID Data Partitioning ---
+  partitioning:
+    strategy: "dirichlet"                    # Dirichlet-based label partitioning
+    alpha: 0.5                               # Concentration parameter
+    # α → ∞: IID | α = 1: mild heterogeneity | α = 0.5: moderate | α = 0.1: extreme
+    min_samples_per_client: 100              # Minimum samples guaranteed per client
+    temporal_aware: true                     # Preserve temporal order within partitions
+    balance_factor: 0.1                      # Max allowed imbalance ratio
+    
+  # --- PRFGA Aggregation (NOVEL) ---
+  aggregation:
+    method: "coordinate_trimmed_mean"        # Core PRFGA method
+    
+    # Trimming parameters
+    trimming_fraction: 0.1                   # β: fraction trimmed from each tail
+    adaptive_trimming: true                  # Adapt β based on detected Byzantine fraction
+    adaptive_margin: 0.05                    # β_adapt = estimated_byz + margin
+    max_trimming_fraction: 0.4              # Never trim more than 40% from each side
+    
+    # Server momentum
+    momentum: 0.9                            # Server-side momentum (Hsu et al.)
+    nesterov: false                          # Nesterov momentum variant
+    
+    # Learning rate
+    server_lr: 1.0                           # Server-side learning rate (usually 1.0)
+    
+  # --- Client Selection ---
+  client_selection:
+    method: "entropy_weighted"               # Prioritize diverse transaction distributions
+    # Weight: w_i ∝ H(G_i) × r_i
+    # H(G_i) = entropy of transaction categories
+    # r_i = reputation score
+    temperature: 1.0                         # Selection softmax temperature
+    min_selected: 3                          # Always select at least 3 clients
+    
+  # --- Byzantine Resilience ---
+  byzantine:
+    detection_enabled: true
+    max_byzantine_fraction: 0.3              # System tolerates up to 30% adversarial
+    
+    # Detection method
+    detection_method: "spectral_filter"      # Spectral analysis of update matrix
+    spectral_components: 3                   # Top-k singular vectors for projection
+    outlier_threshold: 2.5                   # σ threshold for flagging outliers
+    
+    # Reputation system
+    reputation_enabled: true
+    reputation_initial: 1.0                  # Starting reputation for each client
+    reputation_decay: 0.95                   # Multiplicative decay per round
+    reputation_recovery: 0.1                 # Additive recovery for clean rounds
+    reputation_threshold: 0.3               # Exclude clients below this reputation
+    
+  # --- Gradient Compression ---
+  compression:
+    enabled: true
+    method: "top_k"                          # Top-k sparsification
+    compression_ratio: 0.1                   # Send top 10% of gradient coordinates
+    error_feedback: true                     # Accumulate residual errors
+    quantization_bits: null                  # null = no quantization; 8 = int8
+    
+  # --- Communication ---
+  communication:
+    # For paper reporting
+    measure_bytes: true                      # Track exact bytes transferred per round
+    log_per_round: true                      # Log communication cost each round
+
+
+# ======================
+# Section 7: Training
+# ======================
+training:
+  # --- Standard (Centralized) Training ---
+  standard:
+    epochs: 100
+    batch_size: 512
+    
+    # Optimizer
+    optimizer: "adamw"
+    learning_rate: 1.0e-3
+    weight_decay: 1.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    
+    # Learning Rate Schedule
+    scheduler: "cosine_warmup"
+    warmup_epochs: 5
+    warmup_start_lr: 1.0e-6
+    min_lr: 1.0e-6
+    # Cosine annealing from lr to min_lr over (epochs - warmup_epochs)
+    
+    # Early Stopping
+    early_stopping:
+      enabled: true
+      patience: 15                           # Stop after 15 epochs without improvement
+      min_delta: 1.0e-4                      # Minimum improvement to count
+      monitor: "val_f1"                      # Metric to monitor
+      mode: "max"                            # Higher is better
+      
+    # Gradient Management
+    gradient_clip_norm: 1.0                  # Global gradient norm clipping
+    accumulation_steps: 1                    # Gradient accumulation (increase if OOM)
+    
+  # --- Federated Training ---
+  federated:
+    local_batch_size: 256
+    local_optimizer: "sgd"
+    local_lr: 1.0e-3
+    local_momentum: 0.9
+    local_weight_decay: 1.0e-4
+    local_gradient_clip_norm: 1.0
+    
+    # FedProx regularization (optional, for comparison)
+    fedprox_mu: 0.0                          # 0 = standard FedAvg, >0 = FedProx
+    
+  # --- Loss Function ---
+  loss:
+    type: "focal"                            # "focal", "cross_entropy", "weighted_ce"
+    focal_gamma: 2.0                         # Focusing parameter
+    focal_alpha: 0.75                        # Weight for positive (fraud) class
+    label_smoothing: 0.0                     # 0 = no smoothing
+    
+  # --- Reproducibility ---
+  seed: 42
+  deterministic: true                        # torch.backends.cudnn.deterministic
+  benchmark: false                           # cudnn.benchmark (disable for determinism)
+  num_seeds: 5                               # Each experiment repeated with 5 seeds
+  seeds: [42, 123, 456, 789, 1024]           # Explicit seed list for reproducibility
+
+
+# ======================
+# Section 8: Evaluation
+# ======================
+evaluation:
+  # Metrics
+  metrics: ["f1", "auc_roc", "precision", "recall", "ap", "specificity"]
+  primary_metric: "f1"                       # Used for model selection / early stopping
+  
+  # Confidence Intervals
+  confidence_level: 0.95                     # 95% CI across seeds
+  ci_method: "bootstrap"                     # "bootstrap" or "t_distribution"
+  bootstrap_iterations: 1000                 # For bootstrap CI
+  
+  # Threshold
+  threshold_search: "optimal_f1"             # "optimal_f1", "fixed_0.5", "youden"
+  
+  # Statistical Significance Testing
+  significance:
+    test: "paired_t"                         # Paired t-test across seeds
+    correction: "bonferroni"                 # Multiple comparison correction
+    alpha: 0.05                              # Significance level
+    
+  # Per-dataset Reporting
+  # Addresses Reviewer 3 D5: ALL methods report results on ALL datasets
+  report_per_dataset: true
+  report_per_class: true                     # Per-class precision/recall
+  report_confusion_matrix: true
+
+
+# =======================================
+# Section 9: Temporal Graph Engine
+# (Infrastructure — NOT a contribution)
+# =======================================
+engine:
+  # --- Temporal Index ---
+  temporal_index:
+    type: "btree"                            # B+ tree for temporal range queries
+    max_entries_per_node: 256                # B+ tree branching factor
+    cache_size: 50_000                       # Index node cache (LRU)
+    
+  # --- Graph Sharding (for Bitcoin-L) ---
+  sharding:
+    enabled: true                            # Auto-enable for large graphs
+    threshold_edges: 50_000_000              # Shard if edges exceed this
+    num_shards: 4                            # One per GPU
+    strategy: "temporal_hash"                # Hash on (timestamp_bucket, src_node)
+    rebalance_interval: 1000                 # Rebalance every N batches
+    
+  # --- Streaming Engine ---
+  streaming:
+    buffer_size: 10_000                      # Circular buffer for incoming edges
+    backpressure_threshold: 0.9              # Slow ingestion at 90% buffer
+    window_size_seconds: 3600                # 1-hour sliding window
+    slide_interval_seconds: 300              # 5-minute slide step
+    
+  # --- Pattern Matcher ---
+  patterns:
+    # Predefined fraud pattern templates
+    fan_out:
+      min_targets: 5
+      max_time_window: 600                   # 10 minutes
+    fan_in:
+      min_sources: 5
+      max_time_window: 600
+    circular_flow:
+      max_hops: 5
+      max_time_window: 86400                 # 1 day
+    rapid_succession:
+      min_transactions: 10
+      max_time_window: 60                    # 1 minute
+      
+  # --- Query Processing ---
+  query:
+    timeout_seconds: 5.0                     # Max query execution time
+    max_memory_mb: 2048                      # Per-query memory limit
+    parallel_workers: 4                      # Parallel query execution threads
+    cache_enabled: true
+    cache_size: 10_000                       # Query result cache (LRU)
+    cache_ttl_seconds: 300                   # Cache entry TTL
+
+
+# =================================
+# Section 10: Baseline Models
+# =================================
+baselines:
+  # Shared settings for all baselines
+  shared:
+    hidden_dim: 256                          # Match STADPGraph hidden dim for fairness
+    num_layers: 3                            # Match STADPGraph depth
+    dropout: 0.15
+    epochs: 100                              # Same training budget
+    batch_size: 512
+    learning_rate: 1.0e-3
+    optimizer: "adamw"
+    weight_decay: 1.0e-4
+    
+  # --- TGN (Rossi et al., 2020) ---
+  tgn:
+    memory_dim: 256
+    time_dim: 64
+    embedding_module: "graph_attention"      # "graph_sum", "graph_attention", "identity"
+    message_function: "mlp"                  # "mlp", "identity"
+    aggregator: "last"                       # "mean", "last"
+    memory_updater: "gru"                    # "gru", "rnn"
+    num_heads: 4
+    
+  # --- TGAT (Xu et al., 2020) ---
+  tgat:
+    num_heads: 4
+    time_encoding_dim: 64
+    num_layers: 3
+    
+  # --- Standard GNN Variants ---
+  gcn:
+    type: "gcn"
+    num_layers: 3
+    
+  gat:
+    type: "gat"
+    num_heads: 4
+    num_layers: 3
+    
+  graphsage:
+    type: "graphsage"
+    aggregator: "mean"
+    num_layers: 3
+    
+  # --- FedGraph (Chen et al., 2022) ---
+  fedgraph:
+    sampling_strategy: "intelligent"
+    cross_client_convolution: true
+    communication_rounds: 50
+    
+  # --- Hybrid Baselines (addresses Reviewer 2 D5) ---
+  # These combine components to create FAIR comparisons
+  hybrid:
+    fedgraph_temporal:
+      description: "FedGraph + temporal edge features"
+      federation: "fedgraph"
+      temporal: "manual_features"            # Add temporal features to edges
+      
+    tgn_federated:
+      description: "TGN + FedAvg federation"
+      model: "tgn"
+      federation: "fedavg"
+      
+    tgat_federated:
+      description: "TGAT + FedAvg federation"
+      model: "tgat"
+      federation: "fedavg"
+      
+    gnn_dp:
+      description: "Standard GCN + standard Gaussian DP"
+      model: "gcn"
+      privacy: "standard_gaussian"
+      epsilon: 1.0
+      
+    fedavg_gnn:
+      description: "FedAvg + STADPGraph (no PRFGA)"
+      model: "stadpgraph"
+      federation: "fedavg"
+      
+
+# ==============================
+# Section 11: Experiments
+# ==============================
+experiments:
+  # --- Output Management ---
+  output_dir: "results"
+  checkpoint_dir: "results/checkpoints"
+  figures_dir: "results/figures"
+  tables_dir: "results/tables"
+  logs_dir: "results/logs"
+  
+  # --- Figure Generation ---
+  figures:
+    format: "pdf"                            # Publication-quality vector format
+    dpi: 300                                 # For rasterized elements
+    font_family: "serif"                     # "serif" for IEEE papers
+    font_size: 12
+    title_size: 14
+    label_size: 12
+    tick_size: 10
+    legend_size: 10
+    line_width: 1.5
+    marker_size: 6
+    figsize_single: [4.5, 3.5]             # Single-column figure (inches)
+    figsize_double: [9.0, 3.5]             # Double-column figure
+    figsize_square: [4.5, 4.5]             # Square figure
+    
+    # Color palette (colorblind-friendly, professional)
+    colors:
+      stadpgraph: "#2196F3"                     # Blue - our method
+      baseline_1: "#FF5722"                  # Deep orange
+      baseline_2: "#4CAF50"                  # Green
+      baseline_3: "#9C27B0"                  # Purple
+      baseline_4: "#FF9800"                  # Orange
+      baseline_5: "#607D8B"                  # Blue grey
+      baseline_6: "#795548"                  # Brown
+      ablation: "#E91E63"                    # Pink
+      highlight: "#F44336"                   # Red for emphasis
+      
+    # LaTeX table generation
+    latex_tables: true
+    latex_booktabs: true                     # Use booktabs style
+    latex_precision: 2                       # Decimal places for metrics
+
+  # ====================================================================
+  # PIVOT PROTOCOLS (the new paper's core experiments)
+  # Each block corresponds to one named protocol in experiments.py.
+  # Names match the dispatch table in experiments.PROTOCOLS exactly.
+  # ====================================================================
+
+  # --- 1. Vulnerability Study (THE HEADLINE FIGURE) ---
+  # Sweeps adversary budget B against TNP and shows F1 collapse.
+  # Drives Figure 1; theory and empirical curves must agree.
+  vulnerability_study:
+    enabled: true
+    dataset: "ethereum_s"                    # Single dataset for the headline
+    num_seeds: 3                             # 3-seed mean ± std
+    transaction_budgets: [0, 50, 100, 200, 500, 1000]
+    # B=0 is the no-attack baseline (anchors the F1 axis).
+    # B=1000 is well past the realistic operational ceiling — included
+    # to show the asymptotic blow-up that the theory predicts.
+
+  # --- 2. Naive Defense Fails (PROP. 1 EMPIRICAL VERIFICATION) ---
+  # Compares deterministic TNP @ α=α_mid vs RandomizedTNP @ α~U[α_lo,α_hi].
+  # The expected outcome: V*(rand) > V*(det) AND F1(rand) ≤ F1(det).
+  # If prop1_confirmed=False in the result JSON, the paper's negative
+  # result has failed and something is wrong with the codebase.
+  naive_defense_fails:
+    enabled: true
+    dataset: "ethereum_s"
+    num_seeds: 3
+    attack_budget: 500                       # Fixed B for the comparison
+    alpha_low: 0.05                          # Same as randomized_tnp config
+    alpha_high: 0.20                         # alpha_mid = (lo + hi) / 2 = 0.125
+
+  # --- 3. Defense Evaluation (THE MAIN POSITIVE RESULT) ---
+  # Sweeps B for {TNP, BoundedTNP} and records F1.
+  # The runtime invariant RobustnessTheorem.assert_holds fires per round;
+  # total_theorem_2_violations_observed must equal 0 across the entire grid.
+  defense_evaluation:
+    enabled: true
+    dataset: "ethereum_s"
+    num_seeds: 3
+    transaction_budgets: [0, 100, 500, 1000, 2000]
+    sensitivity_caps: [4.0]                  # Single S_cap for the headline.
+    # To produce the supplementary Pareto-of-defenses figure, list
+    # multiple caps here, e.g. [1.0, 2.0, 4.0, 8.0].
+
+  # --- 4. Mechanism Comparison (HEADLINE TABLE) ---
+  # Cross-tabulates F1 / AUC / precision / recall under 4 mechanisms
+  # × {attack on, attack off}. Output drives Table 1 of the paper.
+  mechanism_comparison:
+    enabled: true
+    dataset: "ethereum_s"
+    num_seeds: 3
+    attack_budget: 500
+    mechanisms: ["standard", "tnp", "randomized_tnp", "bounded_tnp"]
+
+  # --- 5. Byzantine × Adversary (COMPOSABILITY STRESS TEST) ---
+  # Joint stress test in (β, B) space. Tests whether the orthogonal
+  # PRFGA defense composes with the temporal-privacy defense.
+  # The 2D nature limits us to fewer seeds per cell.
+  byzantine_x_adversary:
+    enabled: true
+    dataset: "ethereum_s"
+    num_seeds: 2
+    byzantine_fractions: [0.0, 0.05, 0.15, 0.30]
+    transaction_budgets: [0, 500, 1000]
+
+  # --- 6. Scaling (DOES THE DEFENSE HURT THROUGHPUT?) ---
+  # F1 and wall-clock per round vs # federated clients K.
+  # Honest training only — this isolates the cost of the defense itself.
+  scaling:
+    enabled: true
+    dataset: "ethereum_s"
+    num_seeds: 2
+    client_counts: [5, 10, 20, 50]
+    # K=100 would also be informative but requires >24h on 4× RTX 3090
+    # — leave it for the supplement.
+
+  # --- 7. Defender Pareto (S_cap SELECTION FRONTIER) ---
+  # Pure-analysis protocol; runs in seconds, no GPU. Produces the data
+  # behind Figure 4 of the paper and the recommended_s_cap value that
+  # informs the defense_evaluation config above.
+  defender_pareto:
+    enabled: true
+    dataset: "ethereum_s"
+    decay_alpha: 0.1                         # Match privacy.tnp.decay_alpha
+    s_cap_grid: [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+    max_utility_loss_target: 0.05            # 5% honest-node utility loss
+
+  # ====================================================================
+  # LEGACY PROTOCOLS (kept for the broader study; not on the paper's
+  # main figure path. Run them via main.py --protocol <name>.)
+  # ====================================================================
+
+  # --- Legacy 1: Standard (centralized) Training ---
+  standard_training:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m", "bitcoin_l"]
+    methods: ["stadpgraph", "tgn", "tgat", "gcn", "gat", "graphsage"]
+    
+  # --- Legacy 2: Federated Learning (no adversary) ---
+  federated_learning:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m", "bitcoin_l"]
+    methods: ["stadpgraph", "fedavg_gnn", "fedgraph_temporal",
+              "tgn_federated", "tgat_federated"]
+    rounds: 50
+    report_interval: 5                       # Report metrics every 5 rounds
+    
+  # --- Legacy 3: Privacy-Accuracy Tradeoff (ε sweep, no adversary) ---
+  privacy_analysis:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m"]  # Skip bitcoin_l (too slow)
+    epsilon_values: [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, "inf"]
+    # "inf" = no privacy (upper bound reference)
+    compare_mechanisms: ["tnp", "standard_gaussian"]
+    # Report: ε allocation between training and inference
+    report_allocation: true
+    
+  # --- Legacy 4: Ablation Study (STADPGraph architecture variants) ---
+  ablation:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m", "bitcoin_l"]
+    configurations:
+      full: "STADPGraph (full)"
+      no_tnp: "w/o TNP (standard Gaussian DP)"
+      no_prfga: "w/o PRFGA (FedAvg aggregation)"
+      no_temporal_attention: "w/o multi-scale temporal attention"
+      no_discrepancy: "w/o discrepancy message passing"
+      no_temporal_and_discrepancy: "w/o both (standard GCN layers)"
+      no_compression: "w/o gradient compression"
+      
+  # --- Legacy 5: Federation Size Scaling (broader study; pivot uses scaling: above) ---
+  # PRIMARY RESPONSE to Reviewer 1 main concern
+  scalability:
+    enabled: true
+    datasets: ["ethereum_s", "bitcoin_m"]    # Two representative datasets
+    client_counts: [5, 10, 20, 50, 100]
+    # Measures: F1 vs K, communication cost vs K, convergence rounds vs K,
+    #           wall-clock time per round vs K
+    fixed_rounds: 50                         # Same rounds for all K
+    # Note: K=50,100 simulated via round-robin on 4 GPUs
+    
+  # --- Legacy 6: Streaming Evaluation (throughput / latency) ---
+  streaming:
+    enabled: true
+    datasets: ["ethereum_s", "bitcoin_m"]
+    simulation_hours: 24
+    window_minutes: 60
+    slide_minutes: 5
+    # Measures: throughput (tx/sec), latency (ms), F1 per window, memory usage
+    warmup_hours: 1                          # Initial warmup period (not measured)
+    
+  # --- Legacy 7: Fair Baseline Comparison (vs FedGraph / TGN / TGAT etc.) ---
+  # PRIMARY RESPONSE to Reviewer 2 D5
+  baseline_comparison:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m", "bitcoin_l"]
+    methods:
+      - name: "STADPGraph"
+        type: "stadpgraph_full"
+      - name: "FedGraph+Temp"
+        type: "fedgraph_temporal"
+        description: "FedGraph with temporal edge features"
+      - name: "TGN+FedAvg"
+        type: "tgn_federated"
+        description: "TGN model with FedAvg aggregation"
+      - name: "TGAT+FedAvg"
+        type: "tgat_federated"
+        description: "TGAT model with FedAvg aggregation"
+      - name: "GCN+DP"
+        type: "gnn_dp"
+        description: "Standard GCN with Gaussian DP"
+      - name: "FedAvg+STADPGraph"
+        type: "fedavg_gnn"
+        description: "Our GNN with naive FedAvg (no PRFGA)"
+    # All evaluated with same ε=1.0 privacy budget where applicable
+    fixed_epsilon: 1.0
+    # Per-dataset results with statistical significance (paired t-test)
+    statistical_test: true
+    
+  # --- Legacy 8: Byzantine Resilience (broader study; pivot uses byzantine_x_adversary:) ---
+  byzantine_analysis:
+    enabled: true
+    datasets: ["ethereum_s", "bitcoin_m"]
+    byzantine_fractions: [0.0, 0.1, 0.2, 0.3, 0.4]
+    attack_types:
+      sign_flip:
+        description: "Flip gradient signs"
+        scale: 1.0
+      gaussian_noise:
+        description: "Add large Gaussian noise to gradients"
+        noise_std: 10.0
+      label_flip:
+        description: "Flip fraud/legitimate labels in local training"
+        flip_ratio: 1.0                      # Flip all labels
+      inner_product_manipulation:
+        description: "Fang et al. 2020 optimized attack"
+        # Most sophisticated attack - tests PRFGA limits
+    aggregation_methods:
+      - "prfga"                              # Our method
+      - "fedavg"                             # No defense
+      - "krum"                               # Blanchard et al. 2017
+      - "multi_krum"                         # Multi-Krum variant
+      - "coordinate_median"                  # Yin et al. 2018
+      - "trimmed_mean_fixed"                 # Fixed β (non-adaptive)
+    # Report: F1 vs byzantine fraction, detection rate
+
+
+# ============================
+# Section 12: Logging
+# ============================
+logging:
+  level: "INFO"                              # DEBUG, INFO, WARNING, ERROR
+  console: true                              # Print to stdout
+  file: true                                 # Save to log file
+  log_file: "results/logs/stadpgraph.log"
+  
+  # TensorBoard
+  tensorboard:
+    enabled: true
+    log_dir: "results/tensorboard"
+    log_histograms: false                    # Weight histograms (slow, disable)
+    log_embeddings: false
+    
+  # Weights & Biases (optional)
+  wandb:
+    enabled: false                           # Enable for cloud experiment tracking
+    project: "stadpgraph"
+    entity: null
+    
+  # Training Logging
+  log_interval: 50                           # Log every N batches
+  val_interval: 1                            # Validate every N epochs
+  checkpoint_interval: 5                     # Save checkpoint every N epochs
+  
+  # Resource Monitoring
+  monitor_gpu: true                          # Track GPU memory/utilization
+  monitor_interval: 30                       # Seconds between resource snapshots
+  
+  # Privacy Logging
+  log_privacy_budget: true                   # Log ε consumption per round
+  log_gradient_norms: true                   # Log gradient norms (for clipping analysis)
+  log_aggregation_stats: true                # Log trimming/detection stats per round
